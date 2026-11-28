@@ -1,0 +1,85 @@
+name: termux release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Commit to build'
+        required: true
+        type: string
+        default: '742dc9742b8cd0af97a946f58e50ffe350ae032c'
+      publish:
+        description: 'Publish the GitHub release (default: dry run)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: termux-release-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: ndk
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Cross-compile for Termux
+        env:
+          CC_aarch64_linux_android: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+          AR_aarch64_linux_android: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+        run: cargo build --locked --release --target aarch64-linux-android --bins
+
+      - name: Verify architecture
+        run: |
+          set -euo pipefail
+          file target/aarch64-linux-android/release/rustxng | grep 'ARM aarch64'
+
+      - name: Package and checksum
+        run: |
+          set -euo pipefail
+          dir="rustxng-0.32.0-aarch64-linux-android"
+          mkdir -p "$dir"
+          for bin in rustxng rustxng-index rustxng-wikidump; do
+            cp "target/aarch64-linux-android/release/$bin" "$dir"/
+          done
+          cp LICENSE README.md "$dir"/
+          (cd "$dir" && sha256sum rustxng* > SHA256SUMS)
+          (cd "$dir" && sha256sum -c SHA256SUMS)
+          tar czf "$dir.tar.gz" "$dir"
+          sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rustxng-termux
+          path: rustxng-*.tar.gz*
+
+      - name: Publish release
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "v0.32.0-termux" \
+            rustxng-*.tar.gz rustxng-*.tar.gz.sha256 \
+            --target "${{ inputs.ref }}" \
+            --title "RustXNG 0.32.0 for Termux" \
+            --notes "Native aarch64-linux-android (bionic) binaries for Termux, cross-compiled with Android NDK r27c from nukularai/rustxng 742dc9742b8cd0af97a946f58e50ffe350ae032c (v0.32.0). Extract, then verify with \`sha256sum -c SHA256SUMS\`."
